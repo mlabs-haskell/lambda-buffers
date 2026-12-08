@@ -67,6 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Purescript lbr-plutus -->
 
+## [Unreleased]
+
+### Tools
+
+#### Codegen
+
+- Rust: a type argument is no longer considered phantom when it's only used
+  through another type, for example `a` in `Map Text (Foo a)`. The generated
+  types lose their unnecessary `PhantomData` fields, which is a breaking change
+  for code that was constructing them by hand.
+  [#237](https://github.com/mlabs-haskell/lambda-buffers/issues/237)
+
 ## LambdaBuffers v2.1.0
 
 Cardano van Rossem hard fork (intra-era Conway, major protocol version 11) support,

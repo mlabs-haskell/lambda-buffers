@@ -3,11 +3,9 @@ module LambdaBuffers.Codegen.Rust.Print.TyDef (printTyDef, printTyTopLevel, prin
 import Control.Lens (view)
 import Control.Monad.Reader.Class (asks)
 import Data.Foldable (Foldable (toList))
-import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Map.Ordered (OMap)
 import Data.Map.Ordered qualified as OMap
-import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Traversable (for)
@@ -170,44 +168,39 @@ printProd parentTyN tyArgs (PC.Product fields _) = do
     else return $ encloseSep lparen rparen comma (pub <$> (tyDocs <> phantomFields)) <> semi
 
 {- | Filter out unused type arguments in order to make PhantomData fields for them
-This is done in a recursive manner: if we encounter a type application, we resolve the type from TyDefs, and substitute
-all type variable with the arguments from the parent types type abstraction. We're also keeping track of all
-the type names already seen to avoid infinite recursions.
+This is done in a recursive manner: if we encounter a type application, we resolve the type from TyDefs, work out which
+of its type arguments it actually uses, and only look for type variables in the types applied in those positions.
+Opaque types have no body to inspect, so they're assumed to use all of their type arguments. We're also keeping track of
+all the type names already seen to avoid infinite recursions.
 -}
 collectPhantomTyArgs :: PC.TyDefs -> PC.ModuleName -> PC.TyName -> [PC.Ty] -> [PC.TyArg] -> [PC.TyArg]
-collectPhantomTyArgs iTyDefs ownMn parentTyN tys tyArgs = foldr (go (Set.singleton (PC.mkInfoLess parentTyN))) tyArgs tys
+collectPhantomTyArgs iTyDefs ownMn parentTyN tys = filter (\(PC.TyArg varName _ _) -> not $ Set.member (PC.mkInfoLess varName) usedTyVars)
   where
-    go :: Set (PC.InfoLess PC.TyName) -> PC.Ty -> [PC.TyArg] -> [PC.TyArg]
-    go _ (PC.TyVarI (PC.TyVar (PC.VarName varName _))) tyArgs' = filter (\(PC.TyArg (PC.VarName varName' _) _ _) -> varName /= varName') tyArgs'
-    go seenTys (PC.TyAppI (PC.TyApp tyFunc tys' _)) tyArgs' =
+    usedTyVars :: Set (PC.InfoLess PC.VarName)
+    usedTyVars = foldMap (go (mkInfoLess ownMn) (Set.singleton (mkInfoLess ownMn, mkInfoLess parentTyN))) tys
+
+    -- Collects the type variables used by a `Ty` that's defined in module `mn`.
+    go :: PC.InfoLess PC.ModuleName -> Set PC.QTyName -> PC.Ty -> Set (PC.InfoLess PC.VarName)
+    go _ _ (PC.TyVarI (PC.TyVar varName)) = Set.singleton (PC.mkInfoLess varName)
+    go mn seenTys (PC.TyAppI (PC.TyApp tyFunc tys' _)) =
       case tyFunc of
         PC.TyRefI ref ->
-          let qtyN@(_, tyN) =
+          let qtyN@(refMn, _) =
                 case ref of
-                  PC.LocalI (PC.LocalRef tyN' _) -> (mkInfoLess ownMn, mkInfoLess tyN')
-                  PC.ForeignI (PC.ForeignRef tyN' mn _) -> (mkInfoLess mn, mkInfoLess tyN')
-
-              resolvedChildrenTys =
-                case Map.lookup qtyN iTyDefs of
-                  Nothing -> [] -- TODO(szg251): Gracefully failing, but this should be an error instead
-                  Just (PC.TyDef _ (PC.TyAbs omap tyBody _) _) ->
-                    let tyAbsArgs = fst <$> OMap.assocs omap
-                        resolvedArgs = Map.fromList $ zip tyAbsArgs tys'
-                        tyBodyTys = case tyBody of
-                          PC.OpaqueI _other -> []
-                          PC.SumI (PC.Sum ctors _) -> sumCtorTys ctors
-                          PC.ProductI (PC.Product fields _) -> fields
-                          PC.RecordI (PC.Record fields _) -> recFieldTys fields
-                     in resolveTyVar resolvedArgs <$> tyBodyTys
-           in if Set.member tyN seenTys
-                then tyArgs'
-                else foldr (go (Set.insert tyN seenTys)) tyArgs' resolvedChildrenTys
-        _other -> tyArgs'
-    go _ (PC.TyRefI _) tyArgs' = tyArgs'
-
-    resolveTyVar :: Map (PC.InfoLess PC.VarName) PC.Ty -> PC.Ty -> PC.Ty
-    resolveTyVar resolvedArgs ty@(PC.TyVarI (PC.TyVar varName)) = fromMaybe ty $ Map.lookup (PC.mkInfoLess varName) resolvedArgs -- TODO(szg251): Should this be an error too? Guess so..
-    resolveTyVar _ ty = ty
+                  PC.LocalI (PC.LocalRef tyN' _) -> (mn, mkInfoLess tyN')
+                  PC.ForeignI (PC.ForeignRef tyN' mn' _) -> (mkInfoLess mn', mkInfoLess tyN')
+           in case Map.lookup qtyN iTyDefs of
+                Nothing -> mempty -- TODO(szg251): Gracefully failing, but this should be an error instead
+                Just (PC.TyDef _ (PC.TyAbs _ (PC.OpaqueI _) _) _) -> foldMap (go mn seenTys) tys'
+                Just (PC.TyDef _ (PC.TyAbs omap _ _) _)
+                  | Set.member qtyN seenTys -> mempty
+                  | otherwise ->
+                      let usedTyAbsArgs = foldMap (go refMn (Set.insert qtyN seenTys)) (findChildren iTyDefs qtyN)
+                       in foldMap
+                            (go mn seenTys)
+                            [ty | (tyAbsArg, ty) <- zip (fst <$> OMap.assocs omap) tys', Set.member tyAbsArg usedTyAbsArgs]
+        _other -> mempty
+    go _ _ (PC.TyRefI _) = mempty
 
 -- | Returns Ty information of all record fields, sorted by field name
 recFieldTys :: OMap (PC.InfoLess PC.FieldName) PC.Field -> [PC.Ty]
